@@ -1,0 +1,12 @@
+# Report generation and tests, tested on Python 3.8.2.
+# From the project root: python -B reports_2026.py [all|hs|hku]
+numpy==1.21.0
+pandas==1.5.3
+scipy==1.10.1
+statsmodels==0.14.1
+matplotlib==3.3.2
+seaborn==0.11.0
+factor-analyzer==0.5.1
+scikit-learn==1.0.2
+reportlab==3.6.13
+pytest==6.1.1

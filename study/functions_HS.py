@@ -2,9 +2,7 @@
 
 The module reuses the validated questionnaire codebook and scoring rules in
 ``functions.py``.  The high-school sample is intentionally used for
-description and exploratory comparisons only.  The two-factor EFA models are
-estimated from the earlier 232-student Phase I reference sample and then
-applied to the high-school responses.
+description and exploratory comparisons only.
 """
 
 from pathlib import Path
@@ -17,7 +15,7 @@ from matplotlib.patches import FancyBboxPatch
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
-from functions import (
+from .functions import (
     AI_EFA_ITEMS,
     SES_EFA_ITEMS_2DIM,
     add_mediator_composites,
@@ -25,13 +23,11 @@ from functions import (
     clean_text,
     cronbach_alpha,
     extract_leading_code,
-    fit_efa,
     mediator_map,
     phase_i_schema,
-    prepare_dataset,
     score_pre_ai_items,
-    score_ses_index,
     validate_unique_ids,
+    rename_map,
 )
 
 
@@ -52,14 +48,16 @@ AI_FACTOR_LABELS = {
 }
 
 SES_FACTOR_LABELS = {
-    "ses_education": "Parental educational capital",
-    "ses_resources": "Household material resources",
+    "ses_education": "Parental education",
+    "ses_resources": "Household resources",
 }
 
 MEDIATOR_LABELS = {
+    "conceptual_exposure_score": "Conceptual exposure",
+    "learning_ecology_score": "Learning support",
     "practical_ai_use_score": "Practical AI use",
     "language_load_score": "Language difficulty",
-    "epistemic_stance_score": "Evaluative stance",
+    "epistemic_stance_score": "Checking information",
 }
 
 OUTCOME_LABELS = {
@@ -81,23 +79,23 @@ AI_ITEM_LABELS = {
 }
 
 AI_IDEA_PAIRS = {
-    "Data and training": (
+    "Bias in AI training data": (
         "ai_concept_data_bias_scored_num",
         "ai_ability_training_data_scored_num",
     ),
-    "Black box and explainability": (
+    "Explaining AI decisions": (
         "ai_concept_blackbox_scored_num",
         "ai_ability_explainability_scored_num",
     ),
-    "Input sensitivity": (
+    "Sensitivity to input changes": (
         "ai_concept_input_variation_scored_num",
         "ai_ability_input_sensitivity_scored_num",
     ),
-    "Prompt wording": (
+    "Effects of prompt wording": (
         "ai_concept_prompt_wording_scored_num",
         "ai_ability_prompting_scored_num",
     ),
-    "Social and ethical impact": (
+    "Social and ethical risks": (
         "ai_concept_social_ethics_scored_num",
         "ai_ability_social_ethics_scored_num",
     ),
@@ -129,6 +127,35 @@ def set_report_style():
     )
 
 
+def _forms_responses(raw):
+    """Map the text-labelled school export to the shared Phase I schema."""
+    starts = [
+        "Create your study", "What is the highest", "What is the highest",
+        "What is the approximate", "Which type of school", "Which type of housing",
+        "How many people", "What was the approximate", "Did you have regular",
+        "How would you describe", "Which language", "During this school year",
+        "Have you ever", "An AI system is trained", "If I am deciding",
+        "An AI system makes a decision", "If I am trying", "An AI system is used",
+        "If an AI system gives", "When interacting", "If an AI system's response",
+        "An AI system makes decisions", "If I am evaluating", "How often have",
+        "How familiar", "How often did you interact", "How often did you experiment",
+        "How often did you discuss", "To what extent", "How often did you rely",
+        "How often did language", "How comfortable", "How often did you consider",
+    ]
+    headers = raw.columns[1:34]
+    if (len(headers) != len(starts) or
+            any(not h.startswith(p) for h, p in zip(headers, starts)) or
+            not all(headers[i].endswith(str(i) + "?") for i in (1, 2))):
+        raise ValueError("Check the order of the Forms questions before scoring")
+    keys = list(rename_map)
+    out = raw[headers].copy()
+    out.columns = keys[:10] + ["languages"] + keys[14:]
+    for key in keys[10:14]:
+        out[key] = out.languages.str.contains(key.split("->")[1], regex=False).astype(int)
+    out[keys[15]] = out[keys[15]].str.strip().map({"Yes": "1", "No": "0"})
+    return out[keys]
+
+
 def _parse_phase_i_files(paths, school_labels):
     """Load and parse Phase I files while preserving non-substantive missing codes."""
     if len(paths) != len(school_labels):
@@ -136,7 +163,9 @@ def _parse_phase_i_files(paths, school_labels):
 
     parts = []
     for path, school in zip(paths, school_labels):
-        raw = pd.read_csv(path)
+        raw = pd.read_csv(path, dtype=str)
+        if "Create your study code" in raw:
+            raw = _forms_responses(raw)
         _, rename = phase_i_schema(raw.columns, context=f"High school {school}")
         part = raw.rename(columns=rename).copy()
         part["school"] = str(school)
@@ -144,6 +173,7 @@ def _parse_phase_i_files(paths, school_labels):
         parts.append(part)
 
     df = pd.concat(parts, ignore_index=True, sort=False)
+    df["id"] = df.id.str.strip().str.upper()
     df["id"] = validate_unique_ids(df, "id", context="Combined high-school Phase I")
 
     for col in df.columns:
@@ -190,119 +220,39 @@ def _parse_phase_i_files(paths, school_labels):
     return df
 
 
-def fit_phase_i_reference_models(base_dir="datasets"):
-    """Fit the established two-factor EFA models on the 232-student reference sample."""
-    base = Path(base_dir)
-    legacy, _ = prepare_dataset(
-        base / "AI_Lit_Que_1111_25.csv",
-        base / "AI_Lit_Que_1204_25.csv",
-        course_labels=["1111_25", "1204_25"],
-    )
-    current, _ = prepare_dataset(
-        base / "AI_Lit_Que_1111_26.csv",
-        base / "AI_Lit_Que_1201_26.csv",
-        course_labels=["1111_26", "1201_26"],
-    )
-    reference = pd.concat([legacy, current], ignore_index=True, sort=False)
-    reference["id"] = validate_unique_ids(reference, "id", context="Phase I reference")
-    reference, _, _ = score_ses_index(reference)
-    reference["course"] = "Combined"
-    reference_ses = add_ses_space_house_variables(reference)
+HS_SES = [c for c in SES_EFA_ITEMS_2DIM if c != "ses_school_type_ord"]
 
-    ai_fa, _, ai_loadings, ai_variance = fit_efa(
-        reference,
-        "Combined",
-        list(AI_EFA_ITEMS),
-        n_factors=2,
-        rotation="oblimin",
-        method="minres",
-    )
-    ses_fa, _, ses_loadings, ses_variance = fit_efa(
-        reference_ses,
-        "Combined",
-        list(SES_EFA_ITEMS_2DIM),
-        n_factors=2,
-        rotation="oblimin",
-        method="minres",
-    )
 
-    ai_signs = np.array(
-        [
-            1 if ai_loadings.loc[list(AI_EFA_ITEMS)[:5], "Factor1"].mean() >= 0 else -1,
-            1 if ai_loadings.loc[list(AI_EFA_ITEMS)[5:], "Factor2"].mean() >= 0 else -1,
-        ]
-    )
-    ses_signs = np.array(
-        [
-            1
-            if ses_loadings.loc[
-                ["ses_parent1_edu_num", "ses_parent2_edu_num"], "Factor1"
-            ].mean()
-            >= 0
-            else -1,
-            1
-            if ses_loadings.loc[
-                [
-                    "ses_household_income_num",
-                    "ses_financial_constraint_scored_num",
-                    "ses_space_per_person",
-                    "ses_housing_type_ord",
-                ],
-                "Factor2",
-            ].mean()
-            >= 0
-            else -1,
-        ]
-    )
-
-    return {
-        "reference_n": len(reference),
-        "ai_fa": ai_fa,
-        "ses_fa": ses_fa,
-        "ai_signs": ai_signs,
-        "ses_signs": ses_signs,
-        "ai_loadings": ai_loadings,
-        "ses_loadings": ses_loadings,
-        "ai_variance": ai_variance,
-        "ses_variance": ses_variance,
-    }
+def score_school_sample(df):
+    """Use only complete family profiles within the selected sample."""
+    g = df.dropna(subset=HS_SES).copy()
+    g["ses_education"] = g[HS_SES[:2]].mean(axis=1)
+    resources = g[HS_SES[2:]]
+    scaled = (resources - resources.mean()) / resources.std(ddof=0).replace(0, 1)
+    g["ses_resources"] = scaled.mean(axis=1)
+    for key in SES_FACTOR_LABELS:
+        # Round before ranking to keep ties together after floating-point operations.
+        g[key] = g[key].round(10)
+        g[key + "_group"] = np.where(g[key] <= g[key].median(), "Lower", "Higher")
+    return g
 
 
 def prepare_hs_analysis(
-    paths=("datasets/HS/Invictus_PhaseI.csv", "datasets/HS/STTSS_PhaseI.csv"),
+    paths=("datasets/HS/AI_Lit_Invitous_I.csv", "datasets/HS/AI_Lit_STTSS_I.csv"),
     school_labels=("Invictus", "STTSS"),
-    reference_dir="datasets",
 ):
-    """Return the scored high-school data and the fixed reference EFA model."""
+    """Return scored questionnaires and complete family profiles."""
     df = _parse_phase_i_files(paths, school_labels)
-    reference = fit_phase_i_reference_models(reference_dir)
-
-    ai_complete = df[list(AI_EFA_ITEMS)].dropna()
-    ai_scores = reference["ai_fa"].transform(ai_complete) * reference["ai_signs"]
-    df.loc[ai_complete.index, ["ai_understanding", "ai_confidence"]] = ai_scores
-
-    ses_complete = df[list(SES_EFA_ITEMS_2DIM)].dropna()
-    ses_scores = reference["ses_fa"].transform(ses_complete) * reference["ses_signs"]
-    df.loc[ses_complete.index, ["ses_education", "ses_resources"]] = ses_scores
-
-    for factor, label in SES_FACTOR_LABELS.items():
-        valid = df[factor].dropna().sort_values()
-        lower_n = len(valid) // 2
-        group = pd.Series(pd.NA, index=df.index, dtype="object")
-        group.loc[valid.index[:lower_n]] = "Lower"
-        group.loc[valid.index[lower_n:]] = "Higher"
-        df[f"{factor}_group"] = pd.Categorical(
-            group, categories=["Lower", "Higher"], ordered=True
-        )
-
-    return df, reference
+    for key, cols in zip(AI_FACTOR_LABELS, [AI_EFA_ITEMS[:5], AI_EFA_ITEMS[5:]]):
+        df[key] = df[list(cols)].mean(axis=1, skipna=False)
+    return df, score_school_sample(df)
 
 
 def sample_overview(df):
     """Create a compact sample overview table."""
     rows = [
         ("All responses", int(len(df))),
-        ("Complete SES profiles", int(df["ses_education"].notna().sum())),
+        ("Complete SES profiles", int(df[HS_SES].notna().all(axis=1).sum())),
         ("Prior AI course: yes", int(df["ai_course_taken_num"].eq(1).sum())),
         ("Prior AI course: no", int(df["ai_course_taken_num"].eq(0).sum())),
     ]
@@ -380,7 +330,7 @@ def _hedges_g(higher, lower):
 
 
 def compare_ses_groups(df):
-    """Welch comparisons for five outcomes across each rank-based SES split."""
+    """Welch comparisons for seven outcomes across each median-based SES split."""
     outcomes = list(AI_FACTOR_LABELS) + list(MEDIATOR_LABELS)
     rows = []
     for factor, factor_label in SES_FACTOR_LABELS.items():
@@ -427,7 +377,7 @@ def compare_ses_groups(df):
 
 
 def continuous_associations(df):
-    """Spearman associations using the continuous EFA factor scores."""
+    """Spearman associations using the full range of family scores."""
     outcomes = list(AI_FACTOR_LABELS) + list(MEDIATOR_LABELS)
     rows = []
     for factor, factor_label in SES_FACTOR_LABELS.items():
@@ -475,277 +425,29 @@ def prior_course_fisher_tests(df):
     return pd.DataFrame(rows)
 
 
-def plot_score_construction_tree(consistency=None):
-    """Illustrate how paired AI questions and SES items become four EFA scores."""
-    set_report_style()
-    fig, ax = plt.subplots(figsize=(10.8, 5.2))
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1)
+def plot_analysis_workflow():
+    """Conceptual pathway only. All measurements were made at one time."""
+    fig, ax = plt.subplots(figsize=(10, 3))
     ax.axis("off")
-
-    def box(x, y, width, height, label, face, edge, size=9, weight="bold"):
-        patch = FancyBboxPatch(
-            (x, y),
-            width,
-            height,
-            boxstyle="round,pad=0.008,rounding_size=0.012",
-            facecolor=face,
-            edgecolor=edge,
-            linewidth=1.3,
-        )
-        ax.add_patch(patch)
-        ax.text(
-            x + width / 2,
-            y + height / 2,
-            label,
-            ha="center",
-            va="center",
-            fontsize=size,
-            fontweight=weight,
-            color=PALETTE["navy"],
-            linespacing=1.08,
-        )
-        return (x + width / 2, y, x + width / 2, y + height)
-
-    def arrow(start, end, color=PALETTE["slate"], width=1.15):
-        ax.annotate(
-            "",
-            xy=end,
-            xytext=start,
-            arrowprops={"arrowstyle": "-|>", "color": color, "lw": width, "shrinkA": 1, "shrinkB": 1},
-        )
-
-    ax.text(0.01, 0.965, "AI literacy: 10 questions across five Big Ideas", fontsize=13, fontweight="bold", color=PALETTE["navy"], va="top")
-    ai_root = box(0.385, 0.855, 0.23, 0.065, "AI-literacy questions (10)", "#E0F2FE", PALETTE["blue"], size=10)
-
-    consistency_values = {}
-    if consistency is not None:
-        consistency_values = consistency.set_index("Big Idea")["Cronbach alpha"].to_dict()
-    short_idea_labels = {
-        "Data and training": "Data and training",
-        "Black box and explainability": "Black box and explainability",
-        "Input sensitivity": "Input sensitivity",
-        "Prompt wording": "Prompt wording",
-        "Social and ethical impact": "Social and ethical impact",
-    }
-    idea_labels = []
-    for idea in AI_IDEA_PAIRS:
-        label = short_idea_labels[idea]
-        if idea in consistency_values:
-            label = f"{label}\nPair consistency = {consistency_values[idea]:.2f}"
-        idea_labels.append(label)
-    idea_x = [0.012, 0.210, 0.408, 0.606, 0.804]
-    idea_centres = [x + 0.092 for x in idea_x]
-    ax.plot([0.104, 0.896], [0.822, 0.822], color=PALETTE["slate"], linewidth=1.1)
-    ax.plot([0.5, 0.5], [0.855, 0.822], color=PALETTE["slate"], linewidth=1.1)
-
-    understanding_centres = []
-    confidence_centres = []
-    for x, centre, label in zip(idea_x, idea_centres, idea_labels):
-        ax.plot([centre, centre], [0.822, 0.805], color=PALETTE["slate"], linewidth=1.1)
-        box(x, 0.715, 0.184, 0.090, label, "#F8FAFC", "#94A3B8", size=9.0)
-        u = box(x, 0.615, 0.086, 0.068, "Understanding\nquestion", "#DBEAFE", PALETTE["blue"], size=7.4)
-        c = box(x + 0.098, 0.615, 0.086, 0.068, "Confidence\nquestion", "#FFEDD5", PALETTE["orange"], size=7.4)
-        arrow((centre, 0.715), (u[0], 0.683), PALETTE["blue"], 1.0)
-        arrow((centre, 0.715), (c[0], 0.683), PALETTE["orange"], 1.0)
-        understanding_centres.append(u[0])
-        confidence_centres.append(c[0])
-
-    u_bus_y, c_bus_y = 0.575, 0.535
-    ax.plot([min(understanding_centres), max(understanding_centres)], [u_bus_y, u_bus_y], color=PALETTE["blue"], linewidth=1.6)
-    ax.plot([min(confidence_centres), max(confidence_centres)], [c_bus_y, c_bus_y], color=PALETTE["orange"], linewidth=1.6)
-    for centre in understanding_centres:
-        ax.plot([centre, centre], [0.615, u_bus_y], color=PALETTE["blue"], linewidth=1.25)
-    for centre in confidence_centres:
-        ax.plot([centre, centre], [0.615, c_bus_y], color=PALETTE["orange"], linewidth=1.25)
-
-    box(0.245, 0.425, 0.235, 0.075, "AI understanding\n5 understanding questions", "#DBEAFE", PALETTE["blue"], size=9.3)
-    box(0.520, 0.425, 0.235, 0.075, "AI confidence\n5 confidence questions", "#FFEDD5", PALETTE["orange"], size=9.3)
-    arrow((0.363, u_bus_y), (0.363, 0.500), PALETTE["blue"], 1.6)
-    arrow((0.638, c_bus_y), (0.638, 0.500), PALETTE["orange"], 1.6)
-    ax.text(0.5, 0.517, "EFA groups similar response patterns", ha="center", va="center", fontsize=8.4, color=PALETTE["slate"], fontweight="bold")
-
-    box(
-        0.145,
-        0.335,
-        0.710,
-        0.047,
-        "Consistency check: within each Big Idea, do its two paired questions tell a similar story?",
-        "#FEF3C7",
-        "#F59E0B",
-        size=10.0,
-    )
-
-    ax.plot([0.01, 0.99], [0.300, 0.300], color="#CBD5E1", linewidth=1.0)
-    ax.text(0.01, 0.280, "Socioeconomic background: six measures", fontsize=13, fontweight="bold", color=PALETTE["navy"], va="top")
-
-    ses_root = box(0.020, 0.120, 0.155, 0.075, "SES measures\n(6)", "#DCFCE7", PALETTE["green"], size=9.5)
-    edu_group = box(0.255, 0.185, 0.300, 0.062, "Parent 1 + Parent 2 education", "#F0FDF4", PALETTE["green"], size=8.7)
-    resource_group = box(0.255, 0.065, 0.300, 0.082, "Income + financial strain +\nliving space + housing", "#F0FDF4", PALETTE["green"], size=8.7)
-    edu_factor = box(0.690, 0.185, 0.285, 0.062, "Parental educational capital", "#DCFCE7", PALETTE["green"], size=9.0)
-    resource_factor = box(0.690, 0.065, 0.285, 0.082, "Household material resources", "#DCFCE7", PALETTE["green"], size=9.0)
-    arrow((ses_root[2], 0.158), (0.255, 0.216), PALETTE["green"], 1.4)
-    arrow((ses_root[2], 0.158), (0.255, 0.106), PALETTE["green"], 1.4)
-    arrow((edu_group[2], 0.216), (0.690, 0.216), PALETTE["green"], 1.4)
-    arrow((resource_group[2], 0.106), (0.690, 0.106), PALETTE["green"], 1.4)
-    ax.text(0.622, 0.160, "EFA", ha="center", va="center", fontsize=9.5, fontweight="bold", color=PALETTE["slate"])
-
-    fig.tight_layout()
+    labels = ["C. Family background\n\nParental education\nHousehold resources",
+              "B. Potential mediators\n\n" + "\n".join(MEDIATOR_LABELS.values()),
+              "A. AI literacy\n\nUnderstanding\nConfidence"]
+    for x, label in zip([.15, .5, .85], labels):
+        ax.text(x, .5, label, ha="center", va="center", color=PALETTE["navy"],
+                bbox=dict(boxstyle="round,pad=.8", fc=PALETTE["light"], ec="none"))
+    for x in [.29, .64]:
+        ax.annotate("", xy=(x+.07, .5), xytext=(x, .5), arrowprops=dict(arrowstyle="->"))
     return fig
 
 
 def plot_preprocessing_flowchart(consistency=None):
-    """Portrait A4 workflow for preparing AI, SES, and mediator variables."""
-    set_report_style()
-    fig, ax = plt.subplots(figsize=(7.2, 10.2))
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1)
-    ax.axis("off")
-
-    def panel(y, height, title, edge):
-        patch = FancyBboxPatch(
-            (0.02, y),
-            0.96,
-            height,
-            boxstyle="round,pad=0.008,rounding_size=0.012",
-            facecolor="#FFFFFF",
-            edgecolor=edge,
-            linewidth=1.4,
-        )
-        ax.add_patch(patch)
-        ax.text(0.05, y + height - 0.026, title, ha="left", va="center", fontsize=13, fontweight="bold", color=PALETTE["navy"])
-
-    def box(x, y, width, height, label, face, edge, size=9.5, weight="bold"):
-        patch = FancyBboxPatch(
-            (x, y),
-            width,
-            height,
-            boxstyle="round,pad=0.008,rounding_size=0.010",
-            facecolor=face,
-            edgecolor=edge,
-            linewidth=1.3,
-        )
-        ax.add_patch(patch)
-        ax.text(
-            x + width / 2,
-            y + height / 2,
-            label,
-            ha="center",
-            va="center",
-            fontsize=size,
-            fontweight=weight,
-            color=PALETTE["navy"],
-            linespacing=1.14,
-        )
-
-    def arrow(start, end, color=PALETTE["slate"], width=1.4):
-        ax.annotate(
-            "",
-            xy=end,
-            xytext=start,
-            arrowprops={"arrowstyle": "-|>", "color": color, "lw": width, "shrinkA": 1, "shrinkB": 1},
-        )
-
-    consistency_values = {}
-    if consistency is not None:
-        consistency_values = consistency.set_index("Big Idea")["Cronbach alpha"].to_dict()
-
-    panel(0.515, 0.465, "1. AI literacy", PALETTE["blue"])
-    box(0.20, 0.865, 0.60, 0.050, "10 scored questions", "#E0F2FE", PALETTE["blue"], size=11)
-    arrow((0.50, 0.865), (0.50, 0.828), PALETTE["blue"])
-
-    idea_lines = ["Five Big Ideas - each has one understanding and one confidence question"]
-    for idea in AI_IDEA_PAIRS:
-        value = consistency_values.get(idea, np.nan)
-        suffix = f"pair consistency {value:.2f}" if np.isfinite(value) else "two-question pair"
-        idea_lines.append(f"{idea}: {suffix}")
-    box(0.09, 0.660, 0.82, 0.165, "\n".join(idea_lines), "#F8FAFC", "#94A3B8", size=9.0, weight="normal")
-    arrow((0.50, 0.660), (0.50, 0.648), PALETTE["slate"])
-    box(0.32, 0.605, 0.36, 0.040, "EFA groups similar response patterns", "#EEF2FF", PALETTE["navy"], size=9.2)
-    ax.plot([0.50, 0.50], [0.605, 0.593], color=PALETTE["slate"], linewidth=1.3)
-    ax.plot([0.27, 0.73], [0.593, 0.593], color=PALETTE["slate"], linewidth=1.3)
-    arrow((0.27, 0.593), (0.27, 0.581), PALETTE["blue"])
-    arrow((0.73, 0.593), (0.73, 0.581), PALETTE["orange"])
-    box(0.07, 0.530, 0.40, 0.050, "AI understanding\n5 understanding questions", "#DBEAFE", PALETTE["blue"], size=9.5)
-    box(0.53, 0.530, 0.40, 0.050, "AI confidence\n5 confidence questions", "#FFEDD5", PALETTE["orange"], size=9.5)
-
-    panel(0.270, 0.225, "2. Socioeconomic background", PALETTE["green"])
-    box(0.20, 0.410, 0.60, 0.040, "6 SES measures", "#DCFCE7", PALETTE["green"], size=10.5)
-    ax.plot([0.50, 0.50], [0.410, 0.399], color=PALETTE["green"], linewidth=1.3)
-    ax.plot([0.26, 0.74], [0.399, 0.399], color=PALETTE["green"], linewidth=1.3)
-    arrow((0.26, 0.399), (0.26, 0.387), PALETTE["green"])
-    arrow((0.74, 0.399), (0.74, 0.387), PALETTE["green"])
-    box(0.05, 0.337, 0.42, 0.048, "Parent 1 + Parent 2 education", "#F0FDF4", PALETTE["green"], size=9.2)
-    box(0.53, 0.337, 0.42, 0.048, "Income + financial strain +\nliving space + housing", "#F0FDF4", PALETTE["green"], size=8.8)
-    arrow((0.26, 0.337), (0.26, 0.324), PALETTE["green"])
-    arrow((0.74, 0.337), (0.74, 0.324), PALETTE["green"])
-    ax.text(0.50, 0.327, "EFA", ha="center", va="center", fontsize=9, fontweight="bold", color=PALETTE["slate"])
-    box(0.05, 0.282, 0.42, 0.040, "Parental educational capital", "#DCFCE7", PALETTE["green"], size=9.3)
-    box(0.53, 0.282, 0.42, 0.040, "Household material resources", "#DCFCE7", PALETTE["green"], size=9.3)
-
-    panel(0.010, 0.240, "3. Mediators", PALETTE["magenta"])
-    box(0.20, 0.172, 0.60, 0.038, "10 questions: 5 mediator pairs", "#FCE7F3", PALETTE["magenta"], size=10.0)
-    arrow((0.50, 0.172), (0.50, 0.157), PALETTE["magenta"])
-    box(0.25, 0.120, 0.50, 0.034, "Average the two questions in each pair", "#FDF2F8", PALETTE["magenta"], size=9.2)
-    ax.plot([0.50, 0.50], [0.120, 0.109], color=PALETTE["magenta"], linewidth=1.3)
-    ax.plot([0.31, 0.80], [0.109, 0.109], color=PALETTE["magenta"], linewidth=1.3)
-    arrow((0.31, 0.109), (0.31, 0.098), PALETTE["magenta"])
-    arrow((0.80, 0.109), (0.80, 0.098), "#94A3B8")
-    box(0.04, 0.026, 0.54, 0.070, "Retained for this report (3)\nPractical AI use | Language difficulty | Evaluative stance", "#FCE7F3", PALETTE["magenta"], size=9.0)
-    box(0.62, 0.026, 0.34, 0.070, "Not retained (2)\nConceptual exposure\nLearning ecology", "#F1F5F9", "#94A3B8", size=8.8)
-
-    fig.tight_layout(pad=0.4)
+    fig = plot_analysis_workflow()
+    fig.suptitle("Questionnaire blocks and proposed relationships")
     return fig
 
 
-def plot_analysis_workflow():
-    """Portrait workflow showing how the prepared variables enter each test."""
-    set_report_style()
-    fig, ax = plt.subplots(figsize=(7.2, 7.8))
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1)
-    ax.axis("off")
-
-    def box(x, y, width, height, label, face, edge, size=9.5, weight="bold"):
-        patch = FancyBboxPatch(
-            (x, y),
-            width,
-            height,
-            boxstyle="round,pad=0.008,rounding_size=0.010",
-            facecolor=face,
-            edgecolor=edge,
-            linewidth=1.3,
-        )
-        ax.add_patch(patch)
-        ax.text(x + width / 2, y + height / 2, label, ha="center", va="center", fontsize=size, fontweight=weight, color=PALETTE["navy"], linespacing=1.15)
-
-    def arrow(start, end, color=PALETTE["slate"]):
-        ax.annotate("", xy=end, xytext=start, arrowprops={"arrowstyle": "-|>", "color": color, "lw": 1.4, "shrinkA": 1, "shrinkB": 1})
-
-    ax.text(0.03, 0.975, "Prepared variable families", fontsize=14, fontweight="bold", color=PALETTE["navy"], va="top")
-    box(0.08, 0.865, 0.84, 0.075, "SES factors (2)\nParental educational capital | Household material resources", "#DCFCE7", PALETTE["green"], size=10)
-    box(0.08, 0.770, 0.84, 0.075, "AI-literacy outcomes (2)\nAI understanding | AI confidence", "#DBEAFE", PALETTE["blue"], size=10)
-    box(0.08, 0.675, 0.84, 0.075, "Retained mediators (3)\nPractical AI use | Language difficulty | Evaluative stance", "#FCE7F3", PALETTE["magenta"], size=10)
-
-    ax.plot([0.03, 0.97], [0.640, 0.640], color="#CBD5E1", linewidth=1.0)
-    ax.text(0.03, 0.615, "Analysis paths and named statistical tests", fontsize=14, fontweight="bold", color=PALETTE["navy"], va="top")
-
-    box(0.10, 0.525, 0.80, 0.060, "Do lower and higher SES halves differ across the five outcomes?", "#F8FAFC", "#94A3B8", size=9.8)
-    arrow((0.50, 0.525), (0.50, 0.500))
-    box(0.18, 0.442, 0.64, 0.055, "Welch independent-samples t-test", "#EEF2FF", PALETTE["blue"], size=10)
-    arrow((0.50, 0.442), (0.50, 0.418))
-    box(0.18, 0.360, 0.64, 0.055, "Hedges g effect size + 95% interval + BH correction", "#EEF2FF", PALETTE["blue"], size=9.5)
-
-    box(0.10, 0.275, 0.80, 0.060, "Do continuous SES scores move with the five outcomes?", "#F8FAFC", "#94A3B8", size=9.8)
-    arrow((0.50, 0.275), (0.50, 0.250))
-    box(0.18, 0.192, 0.64, 0.055, "Spearman rank correlation + BH correction", "#ECFEFF", PALETTE["cyan"], size=9.8)
-
-    box(0.10, 0.105, 0.80, 0.060, "Is prior AI-course exposure distributed differently across SES halves?", "#F8FAFC", "#94A3B8", size=9.4)
-    arrow((0.50, 0.105), (0.50, 0.080))
-    box(0.25, 0.020, 0.50, 0.055, "Fisher exact test", "#FFF7ED", PALETTE["orange"], size=10.2)
-
-    fig.tight_layout(pad=0.4)
-    return fig
+def plot_score_construction_tree(consistency=None):
+    return plot_preprocessing_flowchart(consistency)
 
 
 def plot_overview(df):
@@ -812,9 +514,9 @@ def _raincloud(ax, data, x, y, order, colors):
 
 
 def plot_overall_distributions(df):
-    """Show the two AI factors and three mediator score distributions."""
+    """Show the two AI scores and five mediator score distributions."""
     set_report_style()
-    fig, axes = plt.subplots(1, 2, figsize=(10.8, 4.8), gridspec_kw={"width_ratios": [1, 1.45]})
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5), gridspec_kw={"width_ratios": [1, 2.5]})
 
     ai_long = df[list(AI_FACTOR_LABELS)].melt(var_name="measure", value_name="score").dropna()
     ai_long["Measure"] = ai_long["measure"].map(AI_FACTOR_LABELS)
@@ -826,10 +528,11 @@ def plot_overall_distributions(df):
         list(AI_FACTOR_LABELS.values()),
         [PALETTE["blue"], PALETTE["orange"]],
     )
-    axes[0].axhline(0, color=PALETTE["slate"], linestyle="--", linewidth=1)
-    axes[0].set_title("AI factors", loc="left")
+    axes[0].axhline(3, color=PALETTE["slate"], linestyle="--", linewidth=1)
+    axes[0].set_ylim(0.8, 5.2)
+    axes[0].set_title("AI literacy", loc="left")
     axes[0].set_xlabel("")
-    axes[0].set_ylabel("EFA score (sample average = 0)")
+    axes[0].set_ylabel("Mean item score (1-5)")
     axes[0].tick_params(axis="x", rotation=12)
 
     med_long = df[list(MEDIATOR_LABELS)].melt(var_name="measure", value_name="score").dropna()
@@ -847,7 +550,7 @@ def plot_overall_distributions(df):
     axes[1].set_xlabel("")
     axes[1].set_ylabel("Mean item score (1-5)")
     axes[1].set_ylim(0.8, 5.2)
-    axes[1].tick_params(axis="x", rotation=12)
+    axes[1].tick_params(axis="x", rotation=28)
     fig.suptitle("Overall score distributions", x=0.02, ha="left", fontsize=17, fontweight="bold", color=PALETTE["navy"])
     fig.tight_layout(rect=[0, 0, 1, 0.91])
     return fig
@@ -891,7 +594,7 @@ def plot_ai_item_profile(profile):
 
 
 def plot_ses_group_comparisons(df):
-    """Compare all five outcomes across the two SES groupings."""
+    """Compare all seven outcomes across the two SES groupings."""
     set_report_style()
     outcomes = list(AI_FACTOR_LABELS) + list(MEDIATOR_LABELS)
     zdata = df.copy()
@@ -899,7 +602,7 @@ def plot_ses_group_comparisons(df):
         sd = zdata[outcome].std(ddof=0)
         zdata[outcome] = (zdata[outcome] - zdata[outcome].mean()) / sd
 
-    fig, axes = plt.subplots(2, 5, figsize=(11.2, 6.0), sharey=True)
+    fig, axes = plt.subplots(2, len(outcomes), figsize=(16, 6.0), sharey=True)
     for row, (factor, factor_label) in enumerate(SES_FACTOR_LABELS.items()):
         group_col = f"{factor}_group"
         for col, outcome in enumerate(outcomes):
@@ -922,7 +625,7 @@ def plot_ses_group_comparisons(df):
                 ax.set_ylabel("")
             ax.tick_params(axis="x", labelrotation=25, labelsize=10)
     fig.suptitle("Outcome distributions in lower and higher SES groups", x=0.02, ha="left", fontsize=16, fontweight="bold", color=PALETTE["navy"])
-    fig.text(0.02, 0.01, "Groups are rank-based halves of each EFA score; each dot is one student.", fontsize=9, color=PALETTE["slate"])
+    fig.text(0.02, 0.01, "Groups split at the median of each family score; each dot is one student.", fontsize=9, color=PALETTE["slate"])
     fig.tight_layout(rect=[0, 0.04, 1, 0.92])
     return fig
 
@@ -990,7 +693,6 @@ def compact_test_table(results):
     out = results.copy()
     out["Higher - lower"] = out["difference"].map(lambda value: f"{value:+.2f}")
     out["Effect size"] = out["hedges_g"].map(lambda value: f"{value:+.2f}")
-    out["p"] = out["p_value"].map(lambda value: f"{value:.3f}")
     out["BH p"] = out["p_bh"].map(lambda value: f"{value:.3f}")
-    return out[["SES dimension", "Outcome", "Higher - lower", "Effect size", "p", "BH p"]]
+    return out[["SES dimension", "Outcome", "Higher - lower", "Effect size", "BH p"]]
 
